@@ -17,6 +17,7 @@ minute until 2026-11-22 20:18 UTC), and its state at the end of each day:
     checkpoints/<log>/<YYYY-MM-DD>.checkpoint              the log's checkpoint at the end of the day
                                                            (stocks at 23:00 UTC, crypto at 23:55 UTC)
     <checkpoint>.ots                                       its OpenTimestamps proof
+    signals/<log>/<YYYY-MM>.jsonl                          the signals of a month, published a month after it
 
 A checkpoint commits to every signal in the log without revealing any of them.
 Its OpenTimestamps proof anchors it in the Bitcoin blockchain: that the
@@ -176,6 +177,188 @@ the stock log with all five witnesses, two of them required:
         if err != nil {
             fail(err.Error())
         }
+    }
+
+    func fail(msg string) {
+        fmt.Fprintln(os.Stderr, msg)
+        os.Exit(1)
+    }
+
+## Published signals
+
+`signals/<log>/<YYYY-MM>.jsonl` holds the entries the log gained in a month, one a line: each line
+is the exact bytes of one entry, followed by a line break that is not part of it. A month ends where
+the log ended on its last day, at the size of that day's `checkpoints/<log>/<YYYY-MM-DD>.checkpoint`;
+an entry made on the last day after that checkpoint goes out with the next month.
+
+An entry is a signal as canonical JSON:
+
+| Field | Meaning |
+|---|---|
+| `id` | the signal's row number in Stonky's database, shared by all its records, so a log's numbers have gaps |
+| `algorithm` | the strategy: `rp` risk premia, `vb` VIX basis, `bs` bond seasonality, `ebr` equity-bond outperformance reversion, `pt` pairs trading |
+| `venue` | `US`: the stock portfolio at Interactive Brokers |
+| `host` | the server the strategy decided on (since 2026-10-15) |
+| `decided_at` | when the strategy decided (UTC) |
+| `next_expected_at` | when its next signal is due: every strategy publishes its full book in every cycle, also when nothing trades, so a missing signal is a visible gap |
+| `source_commit` | the commit of the strategy code that decided |
+| `weights` | the book the strategy intends to hold, as weights of its own capital: long positive, short negative, `{}` flat |
+
+`checksignals.go` below rebuilds the log's Merkle tree from all its published months and checks that
+every checkpoint of the log in this repository is signed by the log's key and that each one no larger
+than the published leaves is a state of that tree, with its root at its size: no published signal was
+changed, left out, reordered or added after its checkpoint was anchored. It also checks that the
+leaves end exactly where the log ended on the last day of the last month published. On GitHub, use
+**Download raw** for the `.jsonl` files too, or a checkout of this repository (`.gitattributes` keeps
+their bytes). With Go 1.26 or later, from the repository's root:
+
+    mkdir checksignals && cd checksignals && go mod init checksignals
+    # main.go: the program below
+    go get golang.org/x/mod@v0.42.0 github.com/transparency-dev/formats@v0.0.0-20251017110053-404c0d5b696c github.com/transparency-dev/merkle@v0.0.2
+    go run . stonky.cz/signals/stocks+3e2485ba+AYsX8zyIzaVDa/sbBUaYEsEnxvI1u0v1LjZuPM7PEWPI ../signals/stocks ../checkpoints/stocks
+
+For October 2026 it prints:
+
+    2026-10.jsonl: 65 signals, entries 0 to 64 of the log
+    OK: 19 checkpoints are states of the tree of the 65 published signals, 2026-10-31.checkpoint included: the log held exactly these at the end of 2026-10.
+    <n> later checkpoints hold signals not published yet.
+
+    // checksignals checks the published signals of a Stonky transparency log against the log's
+    // checkpoints in the stonky-transparency repository. It rebuilds the log's Merkle tree from the
+    // leaves in <signals dir>/<YYYY-MM>.jsonl, the months in order, one leaf a line, and checks that
+    // every checkpoint in <checkpoints dir> is signed by the log's key and that each one no larger than
+    // the leaves published has the root of that tree at its size: nothing published was changed, left
+    // out or added after the checkpoint was anchored. It also checks that the leaves end where the log
+    // ended on the last day of the last month published, so that no signal of that month is missing.
+    // It needs nothing from Stonky but the files of the repository and the log's verifier key.
+    //
+    //    go run . <log key> <signals dir> <checkpoints dir>
+    //    go run . stonky.cz/signals/stocks+3e2485ba+AYsX8zyIzaVDa/sbBUaYEsEnxvI1u0v1LjZuPM7PEWPI signals/stocks checkpoints/stocks
+    package main
+
+    import (
+        "bytes"
+        "fmt"
+        "io/fs"
+        "os"
+        "path/filepath"
+        "regexp"
+        "sort"
+        "strings"
+
+        "github.com/transparency-dev/formats/log"
+        "github.com/transparency-dev/merkle/compact"
+        "github.com/transparency-dev/merkle/rfc6962"
+        "golang.org/x/mod/sumdb/note"
+    )
+
+    var (
+        monthFile = regexp.MustCompile(`^\d{4}-\d{2}\.jsonl$`)
+        dayFile   = regexp.MustCompile(`^(\d{4}-\d{2})-\d{2}\.checkpoint$`)
+    )
+
+    func main() {
+        if len(os.Args) != 4 {
+            fail("usage: go run . <log key> <signals dir> <checkpoints dir>")
+        }
+        msg, err := check(os.Args[1], os.Args[2], os.Args[3])
+        if err != nil {
+            fail(err.Error())
+        }
+        fmt.Print(msg)
+    }
+
+    func check(key, signalsDir, checkpointsDir string) (string, error) {
+        verifier, err := note.NewVerifier(key)
+        if err != nil {
+            return "", fmt.Errorf("log key: %w", err)
+        }
+        var out strings.Builder
+
+        // The leaves, month by month: their hashes and the tree's root at every size.
+        months, err := filepath.Glob(filepath.Join(signalsDir, "*.jsonl"))
+        if err != nil {
+            return "", err
+        }
+        sort.Strings(months)
+        if len(months) == 0 {
+            return "", fmt.Errorf("no <YYYY-MM>.jsonl in %s", signalsDir)
+        }
+        tree := (&compact.RangeFactory{Hash: rfc6962.DefaultHasher.HashChildren}).NewEmptyRange(0)
+        roots := [][]byte{rfc6962.DefaultHasher.EmptyRoot()} // roots[n]: the root of the first n leaves
+        for _, path := range months {
+            if !monthFile.MatchString(filepath.Base(path)) {
+                return "", fmt.Errorf("%s: not a <YYYY-MM>.jsonl file", path)
+            }
+            data, err := os.ReadFile(path)
+            if err != nil {
+                return "", err
+            }
+            if len(data) == 0 || data[len(data)-1] != '\n' {
+                return "", fmt.Errorf("%s: empty, or its last line does not end with a line break", path)
+            }
+            n := 0
+            for _, leaf := range bytes.Split(data[:len(data)-1], []byte("\n")) {
+                // leaf: the exact bytes of the log's entry, the line without its line break
+                if len(leaf) == 0 || bytes.IndexByte(leaf, '\r') >= 0 {
+                    return "", fmt.Errorf("%s, line %d: empty, or a carriage return (download the raw file)", path, n+1)
+                }
+                if err := tree.Append(rfc6962.DefaultHasher.HashLeaf(leaf), nil); err != nil {
+                    return "", err
+                }
+                root, err := tree.GetRootHash(nil)
+                if err != nil {
+                    return "", err
+                }
+                roots = append(roots, root)
+                n++
+            }
+            fmt.Fprintf(&out, "%s: %d signals, entries %d to %d of the log\n", filepath.Base(path), n, len(roots)-1-n, len(roots)-2)
+        }
+        published := uint64(len(roots) - 1)
+
+        // Every checkpoint of the log: signed by its key, and a state of that same tree.
+        lastMonth := strings.TrimSuffix(filepath.Base(months[len(months)-1]), ".jsonl")
+        matched, later := 0, 0
+        var monthEnd string
+        var monthEndSize uint64
+        err = filepath.WalkDir(checkpointsDir, func(path string, d fs.DirEntry, err error) error {
+            if err != nil || d.IsDir() || !strings.HasSuffix(path, ".checkpoint") {
+                return err
+            }
+            raw, err := os.ReadFile(path)
+            if err != nil {
+                return err
+            }
+            cp, _, _, err := log.ParseCheckpoint(raw, verifier.Name(), verifier)
+            if err != nil {
+                return fmt.Errorf("%s: %w", path, err)
+            }
+            if m := dayFile.FindStringSubmatch(d.Name()); m != nil && m[1] == lastMonth && d.Name() > monthEnd {
+                monthEnd, monthEndSize = d.Name(), cp.Size
+            }
+            if cp.Size > published {
+                later++ // a state of the log after the leaves published so far
+                return nil
+            }
+            if !bytes.Equal(cp.Hash, roots[cp.Size]) {
+                return fmt.Errorf("%s: its root for %d entries is not the root of the published leaves", path, cp.Size)
+            }
+            matched++
+            return nil
+        })
+        if err != nil {
+            return "", err
+        }
+        if monthEnd == "" {
+            return "", fmt.Errorf("no checkpoint of a day of %s in %s", lastMonth, checkpointsDir)
+        }
+        if monthEndSize != published {
+            return "", fmt.Errorf("the published signals are %d entries, but the log held %d at the end of %s (%s)", published, monthEndSize, lastMonth, monthEnd)
+        }
+        fmt.Fprintf(&out, "OK: %d checkpoints are states of the tree of the %d published signals, %s included: the log held exactly these at the end of %s.\n", matched, published, monthEnd, lastMonth)
+        fmt.Fprintf(&out, "%d later checkpoints hold signals not published yet.\n", later)
+        return out.String(), nil
     }
 
     func fail(msg string) {
